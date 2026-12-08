@@ -3,9 +3,11 @@
 > **把 iPhone 变成运动相机：先录住过去 60 秒。**
 > 手机挂胸前，屏幕全黑，画面一直在缓冲区里转 —— 等你按下触发，前面那一段也一起留下。
 
-[**▶ 在线体验**](https://action-cam-prerecord.app.workbuddy.host/?sharecode=TQV7AYNESC) · [操作手册](docs/操作手册.md) · [功能清单](docs/功能清单.md) · [快捷指令配置](docs/快捷指令配置说明.md)
+[**▶ 在线体验**](https://liuxiaohui628.github.io/action-cam-pwa/) · [操作手册](docs/操作手册.md) · [功能清单](docs/功能清单.md) · [快捷指令配置](docs/快捷指令配置说明.md)
 
 纯前端，无后端，可离线。为 iPhone（Safari / 主屏幕独立窗口）设计。
+
+> iPhone 请用 **Safari** 打开（微信内置浏览器不支持相机）。
 
 ---
 
@@ -43,7 +45,7 @@
 
 ## 三分钟上手
 
-1. **iPhone Safari 打开** [在线体验地址](https://action-cam-prerecord.app.workbuddy.host/?sharecode=TQV7AYNESC)
+1. **iPhone Safari 打开** <https://liuxiaohui628.github.io/action-cam-pwa/>
 2. 点分享按钮 → **「添加到主屏幕」**，之后从桌面图标进（全屏、无地址栏）
 3. 点 **「开始预录」** → 允许相机
 4. 控制中心把**亮度拉到最低**；设置里把**自动锁定**改成「永不」
