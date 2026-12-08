@@ -333,6 +333,12 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
   -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);
   font-variant-numeric:tabular-nums;
 }
+.gal-item__ok{
+  position:absolute;left:8px;top:8px;
+  width:22px;height:22px;border-radius:50%;display:grid;place-items:center;
+  background:#30d158;color:#fff;font-size:12px;font-weight:700;
+  box-shadow:0 2px 8px rgba(0,0,0,.35);
+}
 .gal-item__kind{
   position:absolute;right:8px;top:8px;
   width:22px;height:22px;border-radius:50%;display:grid;place-items:center;
@@ -423,6 +429,13 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
   transition:opacity .26s ease,transform .26s cubic-bezier(.3,.8,.4,1);
 }
 #toast.show{opacity:1;transform:translate(-50%,0)}
+/* 相册页底部有主按钮，提示改从顶部弹，避免遮挡 */
+#toast.top{
+  top:calc(env(safe-area-inset-top,0px) + 12px);
+  bottom:auto;
+  transform:translate(-50%,-16px);
+}
+#toast.top.show{transform:translate(-50%,0)}
 </style>
 </head>
 <body>
@@ -507,6 +520,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     <button class="btn btn--primary wide" id="btnSession">开始预录</button>
     <button class="btn btn--danger" id="btnRec">开始录制</button>
     <button class="btn" id="btnShot">拍照</button>
+    <button class="btn btn--ghost wide" id="btnOpenGallery">打开本次相册 <span id="sheetGalCount"></span></button>
   </div>
 
   <div class="group">
@@ -678,6 +692,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     triggerAt: 0,       // 本次录制触发时刻（裁剪起点基准）
     wakeLock: null,
     lastExport: null,   // 兼容旧逻辑保留
+    recStartAt: 0,      // 当前录制器启动时刻（= 这一段能回溯的最远点）
     lastChunkAt: 0,     // 最近一次收到分片的时刻，用于探测 timeslice 是否生效
     flushMode: false,   // true = 浏览器不支持 timeslice，改由 requestData 主动冲刷
     prerollBroken: false, // true = 连 requestData 都不可用，预录功能不可用
@@ -694,6 +709,14 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     toastEl.textContent = msg;
     // 操作条在场时把提示顶到它上面，别盖住按钮
     const place = () => {
+      const galOpen = $('#gallery') && $('#gallery').classList.contains('open');
+      if (galOpen) {
+        // 相册页底部是主按钮，提示一律从顶部弹
+        toastEl.classList.add('top');
+        toastEl.style.bottom = '';
+        return;
+      }
+      toastEl.classList.remove('top');
       toastEl.style.bottom = hudbar.classList.contains('show')
         ? 'calc(env(safe-area-inset-bottom,0px) + ' + (hudbar.offsetHeight + 36) + 'px)'
         : '';
@@ -855,6 +878,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
 
     rec.start(CHUNK_MS);
     S.recorder = rec;
+    S.recStartAt = Date.now();
     S.lastChunkAt = Date.now();
     S.flushMode = false;
     startFlushWatchdog();
@@ -924,38 +948,65 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     }
   }
 
-  /* 环形缓冲：丢弃窗口之外的分片 */
+  /* ----------------------------------------------------------------
+   * 缓冲维护
+   * ----------------------------------------------------------------
+   * 早期版本按「分片到达时间」裁剪到最近 60 秒，但在 Safari 上
+   * dataavailable 的产出节奏不可控（可能十几秒才一片），按时间裁
+   * 会把整段内容误删，导出后只剩十几秒。
+   *
+   * 现在改成：一个录制器生命周期内的分片全部保留（它们本来就是
+   * 一段连续的流），靠 recorderCycle() 定时轮换来把窗口钉在
+   * 「至少 preroll 秒」而不是「恰好 preroll 秒」。
+   * ---------------------------------------------------------------- */
   function prune() {
-    // 录制中 / 收尾中：保留「触发时刻 - preroll」之后的一切
-    // 待机中：只保留最近 preroll 秒
-    const keepFrom = (S.recording || S.finalizing)
-      ? S.triggerAt - cfg.preroll * 1000
-      : Date.now() - cfg.preroll * 1000;
-
-    while (S.chunks.length && S.chunks[0].t < keepFrom) S.chunks.shift();
-
-    // 重算内存占用（分片数量最多几百，成本可忽略）
     let total = 0;
     for (let i = 0; i < S.chunks.length; i++) total += S.chunks[i].blob.size;
-    // header 若已被挤出窗口，仍占一份内存，补上（避免重复计算）
     if (S.header && (!S.chunks.length || S.chunks[0].blob !== S.header)) total += S.header.size;
     S.bytes = total;
 
-    // 超上限：待机态强制只留 10 秒；录制态直接收尾保存
+    // 内存兜底：录制中直接收尾保存，待机中重启录制器丢掉旧段
     if (S.bytes > MAX_BYTES && !S.finalizing) {
       if (S.recording) {
         toast('内存接近上限，自动结束并保存');
         stopRecording();
       } else {
-        const hardFrom = Date.now() - 10000;
-        while (S.chunks.length > 1 && S.chunks[0].t < hardFrom) S.chunks.shift();
+        restartRecorderCycle(true);
       }
     }
   }
 
+  /* 定时轮换录制器：待机时每 max(preroll, 120s) 换一段，
+     保证内存有上限，同时「可回溯时长」永远 ≥ preroll */
+  let cycleTimer = 0;
+  function startRecorderCycle() {
+    clearInterval(cycleTimer);
+    cycleTimer = setInterval(() => {
+      if (!S.session || S.recording || S.finalizing) return;
+      const limit = Math.max(cfg.preroll, 120) * 1000;
+      if (Date.now() - S.recStartAt < limit) return;
+      restartRecorderCycle(false);
+    }, 5000);
+  }
+
+  async function restartRecorderCycle(force) {
+    if (!S.session || S.recording || S.finalizing) return;
+    dbg('cycle-restart' + (force ? '(force)' : ''));
+    try {
+      await stopRecorderAsync();     // 吐出旧段，pushChunk 会收下，随后被丢弃
+      S.chunks = [];
+      S.header = null;
+      S.bytes = 0;
+      startRecorder();
+    } catch (e) {
+      try { startRecorder(); } catch (e2) {}
+    }
+  }
+
+  /* 可回溯时长 = 当前录制器已经跑了多久（上限就是它） */
   function bufferSpan() {
-    if (!S.chunks.length) return 0;
-    return (S.chunks[S.chunks.length - 1].t - S.chunks[0].t) / 1000;
+    if (!S.recStartAt) return 0;
+    return Math.max(0, (Date.now() - S.recStartAt) / 1000);
   }
 
   /* ================================================================
@@ -968,6 +1019,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
       startRecorder();
       await acquireWakeLock();
       S.session = true;
+      startRecorderCycle();
       syncUI();
       toast('预录已开启 · 画面持续写入缓冲');
     } catch (err) {
@@ -984,6 +1036,9 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     releaseWakeLock();
     S.session = false;
     hudMode = '';
+    clearInterval(cycleTimer);
+    cycleTimer = 0;
+    S.recStartAt = 0;
     S.chunks = [];
     S.header = null;
     S.bytes = 0;
@@ -998,12 +1053,21 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     recoverTimer = setTimeout(async () => {
       recoverTimer = 0;
       if (!S.session) return;
+
+      // 关键：录制中断时先把已经录到的封存进相册，
+      // 否则重启录制器会清空缓冲，用户拿到的是个被截断的视频。
+      const wasRec = S.recording;
       try {
+        if (wasRec) {
+          dbg('recover-finalize');
+          await stopRecording();
+        }
         dbg('recover');
         stopRecorder();
         await openCamera();
         startRecorder();          // 新 recorder = 新 header，缓冲从头开始
-        toast('摄像头已恢复，缓冲重新累积');
+        if (wasRec) startRecording();
+        toast(wasRec ? '摄像头中断，已把中断前的片段存入相册，并继续录制' : '摄像头已恢复，缓冲重新累积', 3600);
       } catch (e) {
         toast(describeError(e), 3200);
       }
@@ -1053,6 +1117,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     S.recording = true;
     S.triggerAt = Date.now();
     hudMode = '';
+    hudModeUntil = 0;
     dbg('startRecording');
     syncUI();
     // 一开始录就把状态亮出来，否则用户面对黑屏不知道该干嘛
@@ -1068,23 +1133,17 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     S.finalizing = true;          // 收尾期间保持录制窗口，避免长录被误剪
     syncUI();
 
-    const since = S.prerollBroken ? 0 : S.triggerAt - cfg.preroll * 1000;
+    // 一定要 stop()：只有它会把编码器里剩下的整段数据吐出来。
+    // requestData 在 Safari / Chrome 上都不可靠（拿几片之后就不再产出），
+    // 之前靠它「保住缓冲连续」反而导致导出被截断。
+    const segStart = S.recStartAt;
+    await stopRecorderAsync();
 
-    // 首选：requestData 把已编码的尾巴冲出来。成功的话录制器不用停，
-    // 预录缓冲保持连续；失败（fMP4 只在关键帧产出分片，可能什么都拿不到）
-    // 才退回到 stop() —— stop 一定会收尾当前 fragment，但代价是缓冲清零重来。
-    let restarted = false;
-    const got = await flushAndWait(1200);
-    if (!got) {
-      await stopRecorderAsync();
-      restarted = true;
-    }
-
-    const blob = assemble(since);
+    const blob = assemble();
     const ext = S.ext;            // 重启录制器会改写 S.ext，先记下本次的
     S.finalizing = false;
 
-    if (restarted && S.session) {
+    if (S.session) {
       try { startRecorder(); } catch (e) { console.warn('[action-cam] restart failed', e); }
     }
 
@@ -1102,32 +1161,10 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     await addToGallery({ kind: 'video', blob: blob, name: name, dur: durMs });
 
     hudMode = 'saved';
-    openHud(12000);
+    hudModeUntil = Date.now() + 8000;
+    openHud(6000);
     toast('已存入本次相册 · 记得保存到手机', 3000);
     syncUI();
-  }
-
-  /* 主动冲刷一次，等这次 dataavailable 落地。返回是否真的拿到了数据 */
-  function flushAndWait(timeout) {
-    return new Promise((resolve) => {
-      const r = S.recorder;
-      if (!r || r.state !== 'recording') return resolve(false);
-
-      let done = false;
-      const prev = r.ondataavailable;
-      const fin = (ok) => {
-        if (done) return;
-        done = true;
-        r.ondataavailable = prev;
-        resolve(!!ok);
-      };
-      r.ondataavailable = function (ev) {
-        try { prev.call(r, ev); } catch (e) {}
-        fin(ev.data && ev.data.size > 0);
-      };
-      try { r.requestData(); } catch (e) { return fin(false); }
-      setTimeout(() => fin(false), timeout || 1200);
-    });
   }
 
   /* stop() 并等它把最后一块数据交出来（dataavailable 先于 stop 事件触发） */
@@ -1149,15 +1186,16 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     });
   }
 
-  /* 拼接：header（初始化段）+ 窗口内所有分片 */
-  function assemble(sinceMs) {
+  /* 拼接：header（初始化段）+ 这一段的所有分片
+     不做时间过滤 —— 分片的到达时间不等于媒体时间，按它裁剪会误删。 */
+  function assemble() {
     if (!S.chunks.length && !S.header) return null;
     const parts = [];
     if (S.header) parts.push(S.header);
     for (let i = 0; i < S.chunks.length; i++) {
       const c = S.chunks[i];
       if (c.blob === S.header) continue;     // 已作为 header 放过了
-      if (c.t >= sinceMs) parts.push(c.blob);
+      parts.push(c.blob);
     }
     if (parts.length === 0) return null;
     return new Blob(parts, { type: S.mime.split(';')[0] || 'video/mp4' });
@@ -1190,7 +1228,8 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     return false;
   }
 
-  /* 拍照：按设置的方向输出，直接进本次相册，不进下载页 */
+  /* 拍照：按设置的方向裁剪构图（不是旋转），直接进本次相册
+     —— 旋转会让画面侧躺，裁剪才是「竖屏构图」的正确做法 */
   function shootPhoto() {
     if (!S.session) { toast('请先开始预录'); return; }
     if (!video.videoWidth) { toast('画面还没就绪'); return; }
@@ -1198,21 +1237,26 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     const vw = video.videoWidth;
     const vh = video.videoHeight;
     const wantLandscape = cfg.photoOrient === 'landscape';
-    const srcIsLandscape = vw >= vh;
-    const rotate = wantLandscape !== srcIsLandscape;   // 方向不一致就转 90°
+    const targetRatio = wantLandscape ? 4 / 3 : 3 / 4;   // 横屏 4:3 / 竖屏 3:4
+
+    // 从原始帧中心裁一块目标比例的区域
+    const srcRatio = vw / vh;
+    let sw, sh;
+    if (srcRatio > targetRatio) {          // 源更宽 → 裁左右
+      sh = vh;
+      sw = Math.round(vh * targetRatio);
+    } else {                                // 源更高 → 裁上下
+      sw = vw;
+      sh = Math.round(vw / targetRatio);
+    }
+    const sx = Math.round((vw - sw) / 2);
+    const sy = Math.round((vh - sh) / 2);
 
     const c = document.createElement('canvas');
-    c.width  = rotate ? vh : vw;
-    c.height = rotate ? vw : vh;
+    c.width = sw;
+    c.height = sh;
     const ctx = c.getContext('2d');
-
-    if (rotate) {
-      ctx.translate(c.width / 2, c.height / 2);
-      ctx.rotate(Math.PI / 2);
-      ctx.drawImage(video, -vw / 2, -vh / 2, vw, vh);
-    } else {
-      ctx.drawImage(video, 0, 0, vw, vh);
-    }
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
 
     c.toBlob((blob) => {
       if (!blob) { toast('拍照失败'); return; }
@@ -1223,13 +1267,13 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
 
   function exportBuffer() {
     if (!S.session) { toast('请先开始预录'); return; }
-    const blob = assemble(Date.now() - cfg.preroll * 1000);
+    const blob = assemble();
     if (!blob || blob.size < 2048) { toast('缓冲里还没有画面'); return; }
     addToGallery({
       kind: 'video', blob: blob,
       name: 'ACM_' + stamp() + '.' + S.ext,
-      dur: cfg.preroll * 1000,
-    }).then(() => toast('已把最近 ' + cfg.preroll + ' 秒存入相册'));
+      dur: 0,
+    }).then(() => toast('已把当前缓冲存入相册'));
   }
 
   /* ================================================================
@@ -1240,6 +1284,27 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
    * ================================================================ */
   let galSeq = 0;
 
+  /* 从 Blob 读真实时长，避免相册里显示的是估算值 */
+  function blobDuration(blob) {
+    return new Promise((resolve) => {
+      const v = document.createElement('video');
+      v.preload = 'metadata';
+      v.muted = true;
+      const url = URL.createObjectURL(blob);
+      let done = false;
+      const fin = (ms) => {
+        if (done) return;
+        done = true;
+        URL.revokeObjectURL(url);
+        resolve(ms || 0);
+      };
+      v.onloadedmetadata = () => fin(isFinite(v.duration) ? v.duration * 1000 : 0);
+      v.onerror = () => fin(0);
+      v.src = url;
+      setTimeout(() => fin(0), 3500);
+    });
+  }
+
   async function addToGallery(item) {
     const id = 'm' + (++galSeq);
     const entry = {
@@ -1249,6 +1314,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
       name: item.name,
       dur: item.dur || 0,
       ts: Date.now(),
+      saved: false,
       thumb: '',
       url: URL.createObjectURL(item.blob),
     };
@@ -1256,8 +1322,14 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     renderGallery();
     syncHud();
 
-    // 视频缩略图异步补，先出图再说
     if (item.kind === 'video') {
+      // 真实时长 + 缩略图都异步补
+      blobDuration(item.blob).then((ms) => {
+        if (ms > 0) {
+          entry.dur = ms;
+          renderGallery();
+        }
+      });
       videoThumb(item.blob).then((t) => {
         if (!t) return;
         entry.thumb = t;
@@ -1318,6 +1390,18 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     $('#galFoot').style.display = n ? 'block' : 'none';
     $('#hbCount').textContent = n ? String(n) : '';
 
+    // iOS 的分享面板必须由用户手势触发，一次点击只能存一个，
+    // 所以按钮做成「保存下一条」，并显示还剩多少
+    const unsaved = S.gallery.filter((x) => !x.saved).length;
+    const saveBtn = $('#galSaveAll');
+    if (saveBtn) {
+      if (!n) saveBtn.textContent = '保存到手机相册';
+      else if (!unsaved) saveBtn.textContent = '全部已保存 ✓';
+      else if (unsaved === 1) saveBtn.textContent = '保存到手机相册（还剩 1 条）';
+      else saveBtn.textContent = '保存下一条（还剩 ' + unsaved + ' 条）';
+      saveBtn.disabled = n > 0 && !unsaved;
+    }
+
     if (!n) {
       grid.innerHTML = '<div class="gal-empty">去拍一张，或者录一段<br>录完记得存到手机相册</div>';
       return;
@@ -1356,20 +1440,38 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
       tag.textContent = it.kind === 'video' ? fmtDurShort(it.dur) : '照片';
       el.appendChild(tag);
 
+      if (it.saved) {
+        const ok = document.createElement('div');
+        ok.className = 'gal-item__ok';
+        ok.textContent = '✓';
+        el.appendChild(ok);
+      }
+
       el.addEventListener('click', () => openViewer(it.id));
       grid.appendChild(el);
     });
   }
 
-  /* 保存单个媒体到手机相册：优先系统分享面板，失败再退回下载 */
+  /* 保存单个媒体到手机相册：优先系统分享面板，失败/不支持再退回下载。
+     用户主动取消不算保存成功，不标记 ✓。 */
   async function saveItem(item) {
     if (!item) return false;
-    const ok = await shareTo(item.blob, item.name);
-    if (ok) {
-      toast(item.kind === 'video' ? '选择「存储视频」即可进相册' : '选择「存储图像」即可进相册');
-      return true;
+
+    const file = new File([item.blob], item.name, { type: item.blob.type || 'application/octet-stream' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] });
+        item.saved = true;
+        toast(item.kind === 'video' ? '选择「存储视频」即可进相册' : '选择「存储图像」即可进相册');
+        return true;
+      } catch (e) {
+        if (e && e.name === 'AbortError') return false;   // 用户自己取消
+        // 其它错误：往下走下载兜底
+      }
     }
+
     download(item.blob, item.name);
+    item.saved = true;
     toast('已保存到「文件」App');
     return true;
   }
@@ -1377,6 +1479,9 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
   function openGallery() {
     renderGallery();
     closeHud();
+    // 进相册时清掉残留提示，避免它压在主按钮上
+    toastEl.classList.remove('show');
+    clearTimeout(toastTimer);
     $('#gallery').classList.add('open');
     $('#gallery').setAttribute('aria-hidden', 'false');
   }
@@ -1463,6 +1568,8 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     recBtn.classList.add('btn--danger');   // 始终是「录制」这个主动作
 
     $('#btnShot').disabled = !S.session;
+    const sgc = $('#sheetGalCount');
+    if (sgc) sgc.textContent = S.gallery.length ? '· ' + S.gallery.length : '';
 
     const pvOff = $('#pvOff');
     pvOff.style.display = S.session ? 'none' : 'grid';
@@ -1489,6 +1596,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
 
   function openSheet() {
     closeHud();
+    hudMode = '';
     sheet.classList.add('open');
     scrim.classList.add('open');
     syncUI();
@@ -1557,6 +1665,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
    * ================================================================ */
   let hudTimer = 0;
   let hudMode = '';        // '' | 'saved'
+  let hudModeUntil = 0;    // saved 状态的失效时间
 
   function openHud(autoHideMs) {
     hudbar.classList.add('show');
@@ -1592,6 +1701,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
 
     const rec = S.recording;
     const galN = S.gallery.length;
+    if (hudMode === 'saved' && Date.now() > hudModeUntil) hudMode = '';   // 过期就不算 saved
     const saved = hudMode === 'saved' && !rec && galN > 0;
 
     $('#hbDot').classList.toggle('live', rec);
@@ -1751,6 +1861,11 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
 
   $('#btnShot').addEventListener('click', shootPhoto);
 
+  $('#btnOpenGallery').addEventListener('click', () => {
+    closeSheet();
+    openGallery();
+  });
+
   $('#btnClose').addEventListener('click', closeSheet);
   scrim.addEventListener('click', closeSheet);
 
@@ -1815,13 +1930,16 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
   /* 相册 */
   $('#galClose').addEventListener('click', closeGallery);
 
+  /* iOS 上一次点击只能弹一次分享面板，所以按「一次一条」来 */
   $('#galSaveAll').addEventListener('click', async () => {
-    const items = S.gallery.slice();
-    if (!items.length) return;
-    for (let i = 0; i < items.length; i++) {
-      if (i > 0) toast('继续保存第 ' + (i + 1) + ' / ' + items.length + ' 个', 1600);
-      const ok = await saveItem(items[i]);
-      if (!ok) break;
+    const next = S.gallery.filter((x) => !x.saved).pop();
+    if (!next) { toast('都已经保存过了'); return; }
+    const ok = await saveItem(next);
+    if (ok) {
+      next.saved = true;
+      renderGallery();
+      const left = S.gallery.filter((x) => !x.saved).length;
+      if (left) toast('还剩 ' + left + ' 条，再点一次继续保存', 2400);
     }
   });
 
