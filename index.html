@@ -67,6 +67,62 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
 #dot.gone{display:none}
 @keyframes blink{0%,55%{opacity:1}56%,100%{opacity:.12}}
 
+/* 预览态：摄像头画面可见，用来对准取景 */
+body.preview #cam{opacity:.94}
+body.preview #stage{background:#000}
+
+/* ============================================================
+   锁定控件（黑屏态底部）
+   ============================================================ */
+.lockwrap{
+  position:fixed;left:0;right:0;
+  bottom:calc(env(safe-area-inset-bottom,0px) + 26px);
+  display:flex;justify-content:center;
+  z-index:14;pointer-events:none;
+  opacity:0;transform:translateY(12px);
+  transition:opacity .3s ease,transform .3s var(--ease, cubic-bezier(.32,.72,0,1));
+}
+body.dark .lockwrap{opacity:1;transform:none;pointer-events:auto}
+body.preview .lockwrap{opacity:0;pointer-events:none}
+
+.lockpill{
+  display:flex;align-items:center;gap:8px;
+  height:46px;padding:0 20px 0 16px;
+  border-radius:23px;
+  background:rgba(38,38,42,.72);
+  -webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);
+  border:1px solid rgba(255,255,255,.14);
+  box-shadow:0 10px 30px rgba(0,0,0,.6);
+  color:rgba(255,255,255,.82);
+  font-size:12.5px;letter-spacing:.02em;
+  touch-action:none;
+  transition:transform .28s var(--ease, cubic-bezier(.32,.72,0,1)),
+             opacity .25s ease, background .25s ease, box-shadow .25s ease, padding .28s ease;
+}
+.lockpill.dragging{transition:none}
+.lockpill.armed{background:rgba(48,209,88,.22);border-color:rgba(48,209,88,.55);box-shadow:0 0 22px rgba(48,209,88,.35)}
+
+/* 锁定态：收缩成一个小锁图标 */
+body.locked .lockpill{
+  padding:0;width:46px;gap:0;
+  background:rgba(28,28,30,.5);
+  border-color:rgba(255,255,255,.1);
+  opacity:.72;
+}
+body.locked .lockwrap__txt{
+  max-width:0;opacity:0;margin-left:-8px;
+}
+.lockwrap__ico{
+  font-size:15px;line-height:1;
+  transition:transform .3s var(--ease, cubic-bezier(.32,.72,0,1));
+  display:inline-block;
+}
+.lockwrap__txt{
+  overflow:hidden;white-space:nowrap;
+  max-width:120px;opacity:1;
+  transition:max-width .28s var(--ease, cubic-bezier(.32,.72,0,1)),opacity .2s ease;
+}
+
 /* 轻触唤出的快捷操作条（黑屏里唯一看得见的东西） */
 .hudbar{
   position:fixed;left:12px;right:12px;
@@ -84,6 +140,8 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
   transition:opacity .2s ease,transform .26s cubic-bezier(.32,.72,0,1);
 }
 .hudbar.show{opacity:1;transform:none;pointer-events:auto}
+body.locked .hudbar{opacity:0 !important;pointer-events:none !important;transform:translateY(16px) scale(.98) !important}
+body.locked #dot{display:none}          /* 锁定时连状态点都不留，做到全黑 */
 
 .hudbar__head{display:flex;align-items:center;gap:8px;padding:0 3px 12px}
 .hudbar__dot{
@@ -444,6 +502,14 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
 <div id="stage"><video id="cam" playsinline muted autoplay></video></div>
 <div id="dot" aria-hidden="true"></div>
 
+<!-- 锁定控件：黑屏态底部，上滑锁定；锁定后变成小锁，上下滑动解锁 -->
+<div id="lockWrap" class="lockwrap" aria-hidden="true">
+  <div class="lockpill" id="lockPill" role="button" aria-label="锁定屏幕">
+    <span class="lockwrap__ico" id="lockIco">🔓</span>
+    <span class="lockwrap__txt" id="lockTxt">上滑锁定</span>
+  </div>
+</div>
+
 <!-- 轻点屏幕浮出的操作条：告诉用户现在是什么状态、下一步能做什么 -->
 <div id="hudbar" class="hudbar" role="dialog" aria-label="快捷操作">
   <div class="hudbar__head">
@@ -692,10 +758,12 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     triggerAt: 0,       // 本次录制触发时刻（裁剪起点基准）
     wakeLock: null,
     lastExport: null,   // 兼容旧逻辑保留
+    recGen: 0,          // 录制器代次，用于丢弃旧实例的迟到事件
     recStartAt: 0,      // 当前录制器启动时刻（= 这一段能回溯的最远点）
     lastChunkAt: 0,     // 最近一次收到分片的时刻，用于探测 timeslice 是否生效
     flushMode: false,   // true = 浏览器不支持 timeslice，改由 requestData 主动冲刷
     prerollBroken: false, // true = 连 requestData 都不可用，预录功能不可用
+    locked: false,      // 锁定后全黑、只留小锁，防误触
     gallery: [],        // 本次会话的媒体（只在内存里，关页面即清空）
     viewerId: null,     // 当前预览的媒体 id
     busy: false,
@@ -710,7 +778,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     // 操作条在场时把提示顶到它上面，别盖住按钮
     const place = () => {
       const galOpen = $('#gallery') && $('#gallery').classList.contains('open');
-      if (galOpen) {
+      if (galOpen || S.locked) {
         // 相册页底部是主按钮，提示一律从顶部弹
         toastEl.classList.add('top');
         toastEl.style.bottom = '';
@@ -846,6 +914,79 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
   /* ================================================================
    * 三、录制器 + 环形缓冲
    * ================================================================ */
+  /* ----------------------------------------------------------------
+   * 画面方向：MediaRecorder 直接录原始流时，方向完全由系统决定，
+   * 竖着拿手机也可能录出横向视频。要真正控制方向，只能用 canvas
+   * 按目标比例重绘一遍再 captureStream 送去编码。
+   * ---------------------------------------------------------------- */
+  let paintCanvas = null;
+  let paintCtx = null;
+  let paintRaf = 0;
+
+  function orientDims() {
+    const portrait = cfg.photoOrient !== 'landscape';
+    const short = cfg.height >= 1080 ? 1080 : 720;
+    const long = Math.round(short * 16 / 9);
+    return portrait ? { W: short, H: long } : { W: long, H: short };
+  }
+
+  function startPainting() {
+    const { W, H } = orientDims();
+    // 每次都新建 canvas：同一个 canvas 反复 captureStream 后再停轨，
+    // 复用它会产生空流，录出来是坏文件。
+    stopPainting();
+    paintCanvas = document.createElement('canvas');
+    paintCanvas.width = W;
+    paintCanvas.height = H;
+    paintCtx = paintCanvas.getContext('2d');
+    if (paintRaf) return;
+
+    const draw = () => {
+      if (!paintCtx) return;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (vw && vh) {
+        // cover：填满目标框，多出来的裁掉，画面永远正立
+        const srcRatio = vw / vh;
+        const dstRatio = W / H;
+        let sw, sh, sx, sy;
+        if (srcRatio > dstRatio) { sh = vh; sw = vh * dstRatio; sx = (vw - sw) / 2; sy = 0; }
+        else { sw = vw; sh = vw / dstRatio; sx = 0; sy = (vh - sh) / 2; }
+        try { paintCtx.drawImage(video, sx, sy, sw, sh, 0, 0, W, H); } catch (e) {}
+      }
+      paintRaf = requestAnimationFrame(draw);
+    };
+    paintRaf = requestAnimationFrame(draw);
+  }
+
+  function stopPainting() {
+    if (paintRaf) cancelAnimationFrame(paintRaf);
+    paintRaf = 0;
+  }
+
+  /* 组装送进 MediaRecorder 的流：canvas 视频轨 + 原始音频轨 */
+  function buildRecordStream() {
+    // 注意：要在创建 canvas 之前就判断能力，否则第一次永远是 false
+    const canCanvas = typeof HTMLCanvasElement !== 'undefined' &&
+                      typeof HTMLCanvasElement.prototype.captureStream === 'function';
+    if (!canCanvas) return S.stream;          // 老浏览器：退回原始流（方向不可控）
+
+    startPainting();
+    const cs = paintCanvas.captureStream(30);
+    S.canvasStream = cs;
+    const tracks = cs.getVideoTracks().slice();
+    S.stream.getAudioTracks().forEach((t) => tracks.push(t));
+    return new MediaStream(tracks);
+  }
+
+  function releaseCanvasStream() {
+    stopPainting();
+    if (S.canvasStream) {
+      S.canvasStream.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} });
+      S.canvasStream = null;
+    }
+  }
+
   function startRecorder() {
     if (!S.stream) return;
     const mime = pickMime();
@@ -861,20 +1002,31 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
     // 码率跟着分辨率走：720p 4Mbps / 1080p 8Mbps（Safari 可能忽略，不影响正确性）
     opts.videoBitsPerSecond = cfg.height >= 1080 ? 8000000 : 4000000;
 
+    releaseCanvasStream();
+    const recStream = buildRecordStream();
+
     let rec;
     try {
-      rec = new MediaRecorder(S.stream, opts);
+      rec = new MediaRecorder(recStream, opts);
     } catch (e) {
-      rec = new MediaRecorder(S.stream);   // 某些机型不接受 mimeType/码率参数
+      rec = new MediaRecorder(recStream);   // 某些机型不接受 mimeType/码率参数
       S.mime = rec.mimeType || mime;
       S.ext  = S.mime.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
     }
 
+    // 代次校验：切换方向/重启录制器时，旧实例的 dataavailable 会晚到，
+    // 那些分片属于上一条流，混进来会让整个文件无法解析。
+    const gen = ++S.recGen;
     rec.ondataavailable = (ev) => {
+      if (gen !== S.recGen) return;            // 旧录制器的迟到数据，丢弃
       if (!ev.data || !ev.data.size) return;
       pushChunk(ev.data);
     };
-    rec.onerror = () => { toast('录制异常，正在尝试恢复'); scheduleRecover(); };
+    rec.onerror = () => {
+      if (gen !== S.recGen) return;
+      toast('录制异常，正在尝试恢复');
+      scheduleRecover();
+    };
 
     rec.start(CHUNK_MS);
     S.recorder = rec;
@@ -930,6 +1082,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
       try { S.recorder.stop(); } catch (e) {}
     }
     S.recorder = null;
+    releaseCanvasStream();
   }
 
   /* 分片入库 + 裁剪 */
@@ -1020,6 +1173,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
       await acquireWakeLock();
       S.session = true;
       startRecorderCycle();
+      setUI('preview');       // 进 App 先给预览画面，方便对准
       syncUI();
       toast('预录已开启 · 画面持续写入缓冲');
     } catch (err) {
@@ -1748,23 +1902,110 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
   setInterval(syncHud, 250);
 
   /* ================================================================
+   * 七点八、界面模式：预览态 / 黑屏态 / 锁定态
+   * ----------------------------------------------------------------
+   *  preview  看得到画面 + 操作条常驻，用来对准取景
+   *  dark     全黑 + 底部锁定控件，进入拍摄状态
+   *  locked   全黑 + 只剩一个小锁，只能滑动解锁
+   * ================================================================ */
+  let uiMode = 'preview';
+
+  function setUI(mode) {
+    if (S.locked) mode = 'dark';
+    uiMode = mode;
+    document.body.classList.toggle('preview', mode === 'preview');
+    document.body.classList.toggle('dark', mode !== 'preview');
+
+    if (mode === 'preview') {
+      openHud(0);          // 预览态操作条常驻
+    } else {
+      closeHud();          // 黑屏态收起，只留锁定控件
+    }
+    syncUI();
+  }
+
+  function setLocked(v) {
+    S.locked = !!v;
+    document.body.classList.toggle('locked', S.locked);
+
+    const ico = $('#lockIco');
+    const txt = $('#lockTxt');
+    if (S.locked) {
+      ico.textContent = '🔒';
+      txt.textContent = '';
+      document.body.classList.remove('preview');
+      document.body.classList.add('dark');
+      closeHud();
+      toast('已锁定 · 上下滑动小锁解锁', 2600);
+    } else {
+      ico.textContent = '🔓';
+      txt.textContent = '上滑锁定';
+      document.body.classList.remove('locked');
+      setUI('preview');    // 解锁后回到有预览的默认亮度
+      toast('已解锁', 1600);
+    }
+    syncUI();
+  }
+
+  /* 锁定控件拖动：未锁定上滑锁定，锁定后上下滑都能解锁 */
+  (function enableLockDrag() {
+    const pill = $('#lockPill');
+    let startY = 0, dy = 0, dragging = false;
+
+    const pointY = (e) => (e.touches && e.touches[0] ? e.touches[0].clientY : e.clientY);
+    const armedNow = () => (S.locked ? Math.abs(dy) > 52 : dy < -52);
+
+    pill.addEventListener('pointerdown', (e) => {
+      if (!document.body.classList.contains('dark')) return;
+      dragging = true;
+      dy = 0;
+      startY = pointY(e);
+      pill.classList.add('dragging');
+      try { pill.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+
+    pill.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      dy = pointY(e) - startY;
+      if (!S.locked && dy > 0) dy *= 0.25;      // 未锁定时向下拖几乎不动
+      pill.style.transform = 'translateY(' + dy + 'px)';
+      pill.classList.toggle('armed', armedNow());
+    });
+
+    const end = () => {
+      if (!dragging) return;
+      dragging = false;
+      const armed = armedNow();
+      pill.classList.remove('dragging');
+      pill.classList.remove('armed');
+      pill.style.transform = '';
+      if (armed) setLocked(!S.locked);
+    };
+    pill.addEventListener('pointerup', end);
+    pill.addEventListener('pointercancel', end);
+  })();
+
+  /* ================================================================
    * 八、手势：单击状态 / 双击录停 / 三击面板
    * ================================================================ */
   let tapCount = 0, tapTimer = 0, lastTap = 0;
+  let uiBeforeTap = 'preview';
 
   function onTapEnd(e) {
     // 面板/引导/操作条里的点击不参与手势
-    if (e.target.closest && e.target.closest('#sheet, #guide, #toast, .scrim, #hudbar, #reward, #gallery, #viewer')) return;
+    if (e.target.closest && e.target.closest('#sheet, #guide, #toast, .scrim, #hudbar, #reward, #gallery, #viewer, #lockWrap')) return;
+    if (S.locked) return;      // 锁定后整块屏幕不响应，只能滑小锁
+
     const now = Date.now();
     if (now - lastTap > 420) tapCount = 0;
     lastTap = now;
     tapCount++;
     clearTimeout(tapTimer);
 
-    // 第一下立刻给反馈，不等判定 —— 黑屏里没有即时响应会让人以为坏了
+    // 第一下立刻给反馈：预览 ⇄ 黑屏
     if (tapCount === 1) {
-      if (hudbar.classList.contains('show')) closeHud();
-      else openHud();
+      uiBeforeTap = uiMode;
+      setUI(uiMode === 'preview' ? 'dark' : 'preview');
     }
 
     tapTimer = setTimeout(() => {
@@ -1773,7 +2014,7 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
       if (n >= 3) {
         openSheet();                                   // 三击 = 完整设置
       } else if (n === 2) {
-        closeHud();                                    // 双击 = 盲操录/停
+        setUI(uiBeforeTap);                            // 双击：撤销第一下的切换
         S.recording ? stopRecording() : startRecording();
       }
     }, 380);
@@ -1965,7 +2206,21 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
       syncUI();
 
       if (key === 'preroll') { prune(); return; }
-      if (key === 'photoOrient') return;      // 只影响拍照，不用重开流
+
+      // 画面方向改了：canvas 尺寸变了，录制器必须重建（不用重开摄像头）
+      if (key === 'photoOrient') {
+        if (S.session) {
+          (async () => {
+            if (S.recording) await stopRecording();
+            stopRecorder();
+            try { startRecorder(); } catch (e) {}
+            syncUI();
+            toast(cfg.photoOrient === 'landscape' ? '已切换为横屏 16:9' : '已切换为竖屏 9:16', 1800);
+          })();
+        }
+        return;
+      }
+
       // 分辨率/摄像头变更需要重开流
       if (S.session) {
         (async () => {
