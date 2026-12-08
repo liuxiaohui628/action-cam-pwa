@@ -730,15 +730,25 @@ button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;-webki
            window.matchMedia('(display-mode: standalone)').matches;
   }
 
-  /* 选一个当前浏览器支持的录制格式。Safari 只有 MP4，Chrome 走 WebM。 */
+  /* 选一个当前浏览器支持的录制格式。Safari 只有 MP4，Chrome 走 WebM。
+     注意：codecs 参数必须和实际轨道匹配 —— 只写 avc1 会让 Safari 认为
+     这是纯视频容器，把音频轨丢掉，录出来就是无声的。 */
   function pickMime() {
-    const list = [
-      'video/mp4;codecs=avc1.42E01E',
-      'video/mp4',
-      'video/webm;codecs=vp9',
-      'video/webm;codecs=vp8',
-      'video/webm',
-    ];
+    const list = cfg.audio
+      ? [
+          'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/mp4',
+          'video/webm;codecs=vp9,opus',
+          'video/webm;codecs=vp8,opus',
+          'video/webm',
+        ]
+      : [
+          'video/mp4;codecs=avc1.42E01E',
+          'video/mp4',
+          'video/webm;codecs=vp9',
+          'video/webm;codecs=vp8',
+          'video/webm',
+        ];
     if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
     for (const m of list) {
       try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) {}
